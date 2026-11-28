@@ -1,0 +1,14 @@
+.venv/
+venv/
+.env
+credentials.json
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+.git/
+.gitignore
+README.md

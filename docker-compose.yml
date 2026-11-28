@@ -1,0 +1,21 @@
+services:
+  cafi-bot:
+    build: .
+    container_name: cafi-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=sqlite:////app/data/cafi_finance.db
+      - GOOGLE_CREDENTIALS_FILE=/app/credentials.json
+    volumes:
+      - ./data:/app/data
+      - ./credentials.json:/app/credentials.json:ro
+    ports:
+      # Bind localhost only (aman untuk polling & reverse proxy Nginx/Caddy saat webhook)
+      - "127.0.0.1:8000:8000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
