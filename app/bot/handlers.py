@@ -34,13 +34,20 @@ from app.models import Transaction, TransactionCategory, TransactionType
 from app.services.excel import generate_monthly_excel_async
 from app.services.parser import (
     ParsedTransactionItem,
+    answer_financial_question,
+    is_financial_question,
     parse_receipt_transactions,
     parse_single_amount,
     parse_text_transactions,
     parse_voice_transactions,
     resolve_transaction_date,
 )
-from app.services.sheets import schedule_background_sync, sync_transactions_to_sheets
+from app.services.sheets import (
+    pull_transactions_from_sheets,
+    schedule_background_sheet_delete,
+    schedule_background_sync,
+    sync_transactions_to_sheets,
+)
 
 logger = logging.getLogger(__name__)
 router = Router(name="cafi-handlers")
@@ -268,11 +275,14 @@ async def cmd_start_help(message: Message) -> None:
         "📌 <b>Daftar Perintah:</b>\n"
         "• /riwayat <code>[N]</code> — Lihat N transaksi terakhir (default 5) + tombol hapus\n"
         "• /rekap <code>[YYYY-MM]</code> — Ringkasan pemasukan, pengeluaran & kategori\n"
+        "• /detail <code>&lt;Tipe/Kategori&gt;</code> — Rincian item (mis. <code>/detail Tabungan</code>)\n"
         "• /budget <code>[Kategori nominal]</code> — Atur & pantau budget bulanan\n"
         "• /export <code>[YYYY-MM]</code> — Unduh laporan Excel (.xlsx) rapi dengan rumus\n"
-        "• /sync — Sinkronisasi ulang transaksi lokal ke Google Sheets\n"
+        "• /sync — Kirim ulang transaksi lokal ke Google Sheets\n"
+        "• /pull — Tarik & samakan data dari Google Sheets ke database lokal\n"
         "• /backup — Unduh file backup database SQLite (.db)\n"
         "• /help — Tampilkan panduan ini\n\n"
+        "💬 <i>Anda juga bisa langsung bertanya, mis. \"rincikan tabungan bulan ini apa saja?\"</i>\n"
         "<i>Kategori otomatis: Makan, Transport, Tagihan, Belanja, Gaji, Lainnya.</i>"
     )
     await message.answer(guide)
@@ -566,6 +576,80 @@ async def cmd_export(message: Message, command: CommandObject) -> None:
     )
 
 
+@router.message(Command("pull"))
+async def cmd_pull(message: Message) -> None:
+    """Pull all rows from Google Sheets and replace local SQLite data so both match 100%."""
+    user_id = message.from_user.id if message.from_user else 0
+    status_msg = await message.answer("⏳ Menarik data terbaru dari Google Sheets...")
+
+    try:
+        synced_count, skipped = await pull_transactions_from_sheets(user_id)
+        extra = f"\n<i>ℹ️ {skipped} baris dilewati karena format tanggal/nominal tidak valid.</i>" if skipped else ""
+        await status_msg.edit_text(
+            f"✅ <b>Sinkronisasi dari Google Sheets berhasil!</b>\n"
+            f"Total transaksi lokal kini sama persis dengan Google Sheets: "
+            f"<b>{synced_count}</b> transaksi.{extra}\n\n"
+            "<i>Silakan cek /rekap atau /riwayat untuk memverifikasi.</i>"
+        )
+    except Exception as exc:
+        logger.error("Manual /pull failed for user %s: %s", user_id, exc)
+        await status_msg.edit_text(
+            "❌ <b>Gagal menarik data dari Google Sheets.</b>\n"
+            f"Detail: <code>{html.escape(str(exc)[:200])}</code>"
+        )
+
+
+@router.message(Command("detail"))
+async def cmd_detail(message: Message, command: CommandObject) -> None:
+    """Show itemized transactions filtered by type, category, or keyword for current month."""
+    query = (command.args or "").strip()
+    if not query:
+        await message.answer(
+            "ℹ️ Gunakan: <code>/detail &lt;Tipe/Kategori/Kata Kunci&gt;</code>\n"
+            "Contoh:\n"
+            "• <code>/detail Tabungan</code>\n"
+            "• <code>/detail Pemasukan</code>\n"
+            "• <code>/detail Makan</code>\n"
+            "• <code>/detail kopi</code>"
+        )
+        return
+
+    period = _parse_period_arg(None)
+    assert period is not None
+    year, month = period
+    period_label = f"{year:04d}-{month:02d}"
+    user_id = message.from_user.id if message.from_user else 0
+
+    monthly_txs = await get_transactions_by_month(user_id, year, month)
+    q_lower = query.lower()
+    matched = [
+        tx
+        for tx in monthly_txs
+        if (
+            tx.type.lower() == q_lower
+            or tx.category.lower() == q_lower
+            or q_lower in (tx.notes or "").lower()
+        )
+    ]
+
+    if not matched:
+        await message.answer(
+            f"📭 Tidak ada transaksi yang cocok dengan <b>{html.escape(query)}</b> "
+            f"pada periode <b>{period_label}</b>."
+        )
+        return
+
+    total = sum(tx.amount for tx in matched)
+    lines = [f"🔎 <b>Rincian '{html.escape(query)}' ({period_label})</b>\n"]
+    for idx, tx in enumerate(matched, start=1):
+        lines.append(
+            f"{idx}. 📅 {tx.date.isoformat()} | <b>{_format_rupiah(tx.amount)}</b>\n"
+            f"   {html.escape(tx.notes or '-')} <i>({html.escape(tx.type)} · {html.escape(tx.category)})</i>"
+        )
+    lines.append(f"\n🧮 <b>Total ({len(matched)} transaksi): {_format_rupiah(total)}</b>")
+    await message.answer("\n".join(lines))
+
+
 @router.message(Command("sync"))
 async def cmd_sync(message: Message) -> None:
     """Batch-sync all unsynced local transactions to Google Sheets."""
@@ -656,6 +740,7 @@ async def cb_delete_single(callback: CallbackQuery) -> None:
         return
 
     tx = deleted[0]
+    schedule_background_sheet_delete([tx])
     await callback.answer("Transaksi dihapus.")
     if callback.message:
         try:
@@ -666,15 +751,10 @@ async def cb_delete_single(callback: CallbackQuery) -> None:
         except Exception as exc:
             logger.debug("Could not update inline keyboard after delete: %s", exc)
 
-        sync_note = (
-            "\n<i>ℹ️ Catatan: baris yang sudah tersinkron di Google Sheets tidak otomatis dihapus.</i>"
-            if tx.is_synced
-            else ""
-        )
         await callback.message.answer(
             f"🗑️ Transaksi <code>#{tx.id}</code> "
             f"(<b>{html.escape(tx.notes or tx.category)}</b> — {_format_rupiah(tx.amount)}) "
-            f"telah dihapus dari database lokal.{sync_note}"
+            "telah dihapus dari database lokal & sedang dihapus di Google Sheets."
         )
 
 
@@ -693,6 +773,7 @@ async def cb_delete_batch(callback: CallbackQuery) -> None:
         await callback.answer("Semua transaksi tersebut sudah dihapus.", show_alert=True)
         return
 
+    schedule_background_sheet_delete(deleted)
     await callback.answer(f"{len(deleted)} transaksi dihapus.")
     if callback.message:
         try:
@@ -700,14 +781,9 @@ async def cb_delete_batch(callback: CallbackQuery) -> None:
         except Exception as exc:
             logger.debug("Could not clear inline keyboard after batch delete: %s", exc)
 
-        any_synced = any(tx.is_synced for tx in deleted)
-        sync_note = (
-            "\n<i>ℹ️ Catatan: baris yang sudah tersinkron di Google Sheets tidak otomatis dihapus.</i>"
-            if any_synced
-            else ""
-        )
         await callback.message.answer(
-            f"🗑️ Berhasil menghapus <b>{len(deleted)}</b> transaksi dari database lokal.{sync_note}"
+            f"🗑️ Berhasil menghapus <b>{len(deleted)}</b> transaksi dari database lokal "
+            "& sedang dihapus di Google Sheets."
         )
 
 
@@ -770,9 +846,21 @@ async def handle_voice_note(message: Message, bot: Bot) -> None:
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def handle_free_text(message: Message) -> None:
-    """Parse free-form Indonesian chat message into one or more transactions."""
+    """Handle natural financial questions or parse free-form transaction messages."""
     text = (message.text or "").strip()
     if not text:
+        return
+
+    # If the user asks a question about their finances, answer from local SQLite data
+    if is_financial_question(text):
+        period = _parse_period_arg(None)
+        assert period is not None
+        year, month = period
+        period_label = f"{year:04d}-{month:02d}"
+        user_id = message.from_user.id if message.from_user else 0
+        monthly_txs = await get_transactions_by_month(user_id, year, month)
+        answer = await answer_financial_question(text, monthly_txs, period_label)
+        await message.answer(html.escape(answer))
         return
 
     parsed_items, used_fallback = await parse_text_transactions(text)
@@ -782,7 +870,8 @@ async def handle_free_text(message: Message) -> None:
             "Contoh format:\n"
             "• <code>beli kopi 25rb dan parkir 2rb</code>\n"
             "• <code>gajian 5jt</code>\n"
-            "• <code>nabung 500rb</code>"
+            "• <code>nabung 500rb</code>\n\n"
+            "Atau ketik pertanyaan seperti: <i>\"rincikan tabungan bulan ini apa saja?\"</i>"
         )
         return
 

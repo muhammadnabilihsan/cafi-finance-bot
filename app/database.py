@@ -210,6 +210,35 @@ async def delete_transactions(
     return await asyncio.to_thread(_delete_transactions_sync, transaction_ids, telegram_user_id)
 
 
+def _replace_user_transactions_sync(
+    telegram_user_id: int,
+    new_transactions: list[Transaction],
+) -> int:
+    """Atomically replace all transactions for a user with rows pulled from Google Sheets."""
+    with Session(get_engine()) as session:
+        existing = session.exec(
+            select(Transaction).where(Transaction.telegram_user_id == telegram_user_id)
+        ).all()
+        for tx in existing:
+            session.delete(tx)
+        session.flush()
+        session.add_all(new_transactions)
+        session.commit()
+    return len(new_transactions)
+
+
+async def replace_user_transactions(
+    telegram_user_id: int,
+    new_transactions: list[Transaction],
+) -> int:
+    """Asynchronously replace a user's local transactions atomically from Google Sheets."""
+    return await asyncio.to_thread(
+        _replace_user_transactions_sync,
+        telegram_user_id,
+        new_transactions,
+    )
+
+
 def _get_recent_transactions_sync(
     telegram_user_id: int,
     limit: int = 5,

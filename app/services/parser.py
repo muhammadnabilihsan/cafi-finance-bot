@@ -14,7 +14,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.models import TransactionCategory, TransactionType
+from app.models import Transaction, TransactionCategory, TransactionType
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +212,7 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "makan", "kopi", "coffee", "minum", "sarapan", "lunch", "dinner",
         "bakso", "mie", "nasi", "soto", "ayam", "cafe", "kafe", "warteg",
         "jajan", "snack", "teh", "boba", "resto", "gofood", "grabfood",
+        "air mineral", "air kelapa", "jus", "es teh", "es jeruk",
     ),
     TransactionCategory.TRANSPORT.value: (
         "parkir", "bensin", "bbm", "pertalite", "pertamax", "ojek", "gojek",
@@ -219,13 +220,14 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "bus", "transjakarta", "tol", "tiket", "angkot",
     ),
     TransactionCategory.TAGIHAN.value: (
-        "listrik", "pln", "air", "pdam", "wifi", "internet", "pulsa",
-        "paket data", "kuota", "kos", "kontrakan", "sewa", "cicilan",
+        "listrik", "pln", "pdam", "tagihan air", "bayar air", "wifi", "internet",
+        "pulsa", "paket data", "kuota", "kos", "kontrakan", "sewa", "cicilan",
         "bpjs", "asuransi", "tagihan", "pajak", "netflix", "spotify",
     ),
     TransactionCategory.BELANJA.value: (
         "belanja", "beli", "indomaret", "alfamart", "supermarket", "tokopedia",
         "shopee", "baju", "sepatu", "sabun", "skincare", "elektronik", "buku",
+        "keran", "peralatan",
     ),
     TransactionCategory.GAJI.value: (
         "gaji", "gajian", "thr", "bonus", "upah", "honor",
@@ -419,3 +421,138 @@ async def parse_receipt_transactions(
             fallback_result = fallback_parse_text(caption)
             return fallback_result.transactions, True
         return [], True
+
+
+# --- Natural Financial Q&A Assistant ---
+
+_QUESTION_TRIGGERS = (
+    "apa saja",
+    "berapa",
+    "rincikan",
+    "rincian",
+    "detail",
+    "daftar",
+    "sebutkan",
+    "tampilkan",
+    "lihat",
+    "cek ",
+    "total ",
+    "siapa",
+    "kapan",
+    "dapatkah",
+    "bisakah",
+    "tolong cek",
+    "tolong rincikan",
+)
+
+
+def is_financial_question(text: str) -> bool:
+    """Detect whether a free-form message is a question about recorded finances."""
+    cleaned = text.strip().lower()
+    if not cleaned:
+        return False
+    # If the message contains a clear numeric amount with a unit or >= 4 digits, treat as transaction
+    if _AMOUNT_PATTERN.search(cleaned):
+        for m in _AMOUNT_PATTERN.finditer(cleaned):
+            if m.group(2) or len(re.sub(r"\D", "", m.group(1))) >= 4:
+                return False
+    if cleaned.endswith("?"):
+        return True
+    return any(trigger in cleaned for trigger in _QUESTION_TRIGGERS)
+
+
+def _format_transactions_context(transactions: list[Transaction], period_label: str) -> str:
+    if not transactions:
+        return f"Periode {period_label}: Belum ada transaksi."
+    lines = [f"Data transaksi periode {period_label} (total {len(transactions)} transaksi):"]
+    for tx in transactions:
+        lines.append(
+            f"- {tx.date.isoformat()} | {tx.type} | {tx.category} | "
+            f"Rp {int(round(tx.amount)):,} | {tx.notes}".replace(",", ".")
+        )
+    return "\n".join(lines)
+
+
+def _call_gemini_qa_sync(
+    question: str,
+    transactions: list[Transaction],
+    period_label: str,
+) -> str:
+    """Ask Gemini 2.5 Flash to answer a user's question strictly from local DB data."""
+    settings = get_settings()
+    client = _get_gemini_client()
+    context = _format_transactions_context(transactions, period_label)
+    prompt = (
+        "Kamu adalah asisten keuangan pribadi CAFI. Jawab pertanyaan pengguna dengan singkat, "
+        "jelas, dan akurat dalam Bahasa Indonesia HANYA berdasarkan data transaksi berikut. "
+        "Jangan mengarang angka atau transaksi yang tidak ada di data. "
+        "Gunakan format teks biasa / bullet sederhana (tanpa tag HTML).\n\n"
+        f"{context}\n\n"
+        f"Pertanyaan pengguna: {question}"
+    )
+    response = client.models.generate_content(
+        model=settings.gemini_model,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.2),
+    )
+    return (response.text or "").strip()
+
+
+def _fallback_answer_question(
+    question: str,
+    transactions: list[Transaction],
+    period_label: str,
+) -> str:
+    """Offline fallback Q&A that filters transactions by mentioned type/category/keyword."""
+    if not transactions:
+        return f"Belum ada transaksi yang tercatat pada periode {period_label}."
+
+    q_lower = question.lower()
+    matched = [
+        tx
+        for tx in transactions
+        if (
+            tx.type.lower() in q_lower
+            or tx.category.lower() in q_lower
+            or any(
+                word in (tx.notes or "").lower()
+                for word in re.findall(r"[a-zA-Z]{4,}", q_lower)
+                if word not in ("dapatkah", "anda", "merincikan", "rincikan", "rincian", "berapa", "total", "daftar", "bulan", "saja")
+            )
+        )
+    ]
+
+    if not matched:
+        return (
+            f"Ditemukan {len(transactions)} transaksi pada {period_label}. "
+            "Gunakan /rekap untuk ringkasan atau /detail <Tabungan|Pemasukan|Makan|...> untuk rincian spesifik."
+        )
+
+    total = sum(tx.amount for tx in matched)
+    lines = [f"Rincian transaksi ({period_label}) — {len(matched)} item:"]
+    for idx, tx in enumerate(matched, start=1):
+        amt = f"Rp {int(round(tx.amount)):,}".replace(",", ".")
+        lines.append(f"{idx}. {tx.date.isoformat()} | {tx.notes} ({tx.category}) — {amt}")
+    total_str = f"Rp {int(round(total)):,}".replace(",", ".")
+    lines.append(f"\nTotal: {total_str}")
+    return "\n".join(lines)
+
+
+async def answer_financial_question(
+    question: str,
+    transactions: list[Transaction],
+    period_label: str,
+) -> str:
+    """Answer natural-language financial questions using Gemini 2.5 Flash with offline fallback."""
+    try:
+        answer = await asyncio.to_thread(
+            _call_gemini_qa_sync,
+            question,
+            transactions,
+            period_label,
+        )
+        if answer:
+            return answer
+    except Exception as exc:
+        logger.warning("Gemini Q&A failed (%s); using offline fallback.", exc)
+    return _fallback_answer_question(question, transactions, period_label)

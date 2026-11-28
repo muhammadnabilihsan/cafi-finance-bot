@@ -6,14 +6,20 @@ import os
 import re
 import threading
 import weakref
+from datetime import date as date_type
+from datetime import datetime
 from typing import Optional
 
 import gspread
 from google.oauth2.service_account import Credentials
 
 from app.config import get_settings
-from app.database import get_unsynced_by_ids, mark_transactions_synced
-from app.models import Transaction
+from app.database import (
+    get_unsynced_by_ids,
+    mark_transactions_synced,
+    replace_user_transactions,
+)
+from app.models import Transaction, TransactionCategory, TransactionType
 
 logger = logging.getLogger(__name__)
 
@@ -340,5 +346,196 @@ def schedule_background_sync(transactions: list[Transaction]) -> None:
     if not transactions:
         return
     task = asyncio.create_task(_background_sync_worker(transactions))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+# --- Bidirectional Sync: Pull from Sheets & Delete from Sheets ---
+
+_VALID_TYPE_MAP = {t.value.lower(): t.value for t in TransactionType}
+_VALID_CAT_MAP = {c.value.lower(): c.value for c in TransactionCategory}
+
+
+def _parse_sheet_date(raw: str) -> Optional[date_type]:
+    """Parse date cell values from Google Sheets (YYYY-MM-DD, DD/MM/YYYY, MM/DD/YYYY)."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_sheet_amount(raw: str) -> Optional[float]:
+    """Parse currency strings from Google Sheets (e.g. 'Rp 1.200.000', '319.509', '25000')."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    cleaned = re.sub(r"[Rr][Pp]\.?\s*", "", text).strip()
+    if not cleaned:
+        return None
+    # Indonesian thousands with dot (e.g., 1.200.000 or 319.509)
+    if re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+(?:,\d+)?", cleaned):
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    # English thousands with comma (e.g., 1,200,000 or 1,200.50)
+    elif re.fullmatch(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", cleaned):
+        cleaned = cleaned.replace(",", "")
+    else:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        value = float(cleaned)
+        return round(value, 2) if value > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_sheet_rows(
+    raw_rows: list[list[str]],
+    telegram_user_id: int,
+) -> tuple[list[Transaction], int]:
+    """Convert raw 5-column Google Sheet rows (excluding header) into Transaction models."""
+    parsed: list[Transaction] = []
+    skipped = 0
+
+    for row_idx, row in enumerate(raw_rows, start=2):
+        # Pad short rows to 5 columns
+        padded = list(row) + [""] * max(0, 5 - len(row))
+        if not any(cell.strip() for cell in padded[:5]):
+            continue
+
+        tx_date = _parse_sheet_date(padded[0])
+        tx_amount = _parse_sheet_amount(padded[4])
+        if tx_date is None or tx_amount is None:
+            skipped += 1
+            continue
+
+        tx_type = _VALID_TYPE_MAP.get(padded[1].strip().lower(), TransactionType.PENGELUARAN.value)
+        tx_cat = _VALID_CAT_MAP.get(padded[2].strip().lower(), TransactionCategory.LAINNYA.value)
+        tx_notes = padded[3].strip() or tx_cat
+
+        parsed.append(
+            Transaction(
+                telegram_user_id=telegram_user_id,
+                date=tx_date,
+                type=tx_type,
+                category=tx_cat,
+                amount=tx_amount,
+                notes=tx_notes[:500],
+                is_synced=True,
+                sheet_row_id=row_idx,
+            )
+        )
+    return parsed, skipped
+
+
+def _fetch_sheet_rows_sync() -> list[list[str]]:
+    """Fetch all data rows (row 2..end) from the configured Google Worksheet."""
+    try:
+        worksheet = _get_worksheet_sync(force_refresh=False)
+        values = worksheet.get_all_values()
+    except Exception as first_exc:
+        logger.warning("Cached gspread read failed (%s); refreshing session and retrying.", first_exc)
+        reset_sheets_cache()
+        worksheet = _get_worksheet_sync(force_refresh=True)
+        values = worksheet.get_all_values()
+    return values[1:] if len(values) > 1 else []
+
+
+async def pull_transactions_from_sheets(telegram_user_id: int) -> tuple[int, int]:
+    """Pull all rows from Google Sheets and replace local SQLite rows for the user.
+
+    Returns:
+        Tuple of (synced_count, skipped_invalid_rows).
+    """
+    async with _get_sync_lock():
+        raw_rows = await asyncio.to_thread(_fetch_sheet_rows_sync)
+        parsed, skipped = _parse_sheet_rows(raw_rows, telegram_user_id)
+        count = await replace_user_transactions(telegram_user_id, parsed)
+        return count, skipped
+
+
+def _row_matches_transaction(row: list[str], tx: Transaction) -> bool:
+    """Check whether a Google Sheet row matches a Transaction record."""
+    padded = list(row) + [""] * max(0, 5 - len(row))
+    row_date = _parse_sheet_date(padded[0])
+    row_amount = _parse_sheet_amount(padded[4])
+    if row_date != tx.date or row_amount is None or abs(row_amount - tx.amount) > 0.01:
+        return False
+    row_type = padded[1].strip().lower()
+    row_cat = padded[2].strip().lower()
+    row_notes = padded[3].strip().lower()
+    return (
+        row_type == tx.type.lower()
+        and row_cat == tx.category.lower()
+        and row_notes == (tx.notes or "-").strip().lower()
+    )
+
+
+def _delete_transactions_from_sheet_sync(deleted_transactions: list[Transaction]) -> int:
+    """Find and delete matching rows from Google Sheets safely (bottom-up deletion)."""
+    if not deleted_transactions:
+        return 0
+
+    try:
+        worksheet = _get_worksheet_sync(force_refresh=False)
+        all_values = worksheet.get_all_values()
+    except Exception:
+        reset_sheets_cache()
+        worksheet = _get_worksheet_sync(force_refresh=True)
+        all_values = worksheet.get_all_values()
+
+    if len(all_values) <= 1:
+        return 0
+
+    rows_to_delete: set[int] = set()
+    for tx in deleted_transactions:
+        matched_row: Optional[int] = None
+
+        # 1. Check recorded sheet_row_id first if it still matches
+        if tx.sheet_row_id and 2 <= tx.sheet_row_id <= len(all_values):
+            candidate = all_values[tx.sheet_row_id - 1]
+            if tx.sheet_row_id not in rows_to_delete and _row_matches_transaction(candidate, tx):
+                matched_row = tx.sheet_row_id
+
+        # 2. Fallback: scan from bottom to top for exact match
+        if matched_row is None:
+            for row_idx in range(len(all_values), 1, -1):
+                if row_idx in rows_to_delete:
+                    continue
+                if _row_matches_transaction(all_values[row_idx - 1], tx):
+                    matched_row = row_idx
+                    break
+
+        if matched_row is not None:
+            rows_to_delete.add(matched_row)
+
+    # Delete bottom-up so earlier row indices do not shift
+    for row_idx in sorted(rows_to_delete, reverse=True):
+        worksheet.delete_rows(row_idx)
+
+    return len(rows_to_delete)
+
+
+async def _background_delete_worker(deleted_transactions: list[Transaction]) -> None:
+    """Fault-tolerant background task to remove deleted transactions from Google Sheets."""
+    try:
+        async with _get_sync_lock():
+            removed = await asyncio.to_thread(
+                _delete_transactions_from_sheet_sync,
+                deleted_transactions,
+            )
+        logger.info("Background Google Sheets delete removed %d row(s).", removed)
+    except Exception as exc:
+        logger.error("Background Google Sheets delete failed: %s", exc)
+
+
+def schedule_background_sheet_delete(deleted_transactions: list[Transaction]) -> None:
+    """Fire-and-forget asynchronous deletion of rows in Google Sheets."""
+    if not deleted_transactions:
+        return
+    task = asyncio.create_task(_background_delete_worker(deleted_transactions))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
