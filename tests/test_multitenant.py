@@ -326,7 +326,17 @@ def test_admin_commands_and_client_rejection(multitenant_env: Path):
         assert siti_updated.spreadsheet_id == "1AbCdEfGhIjKlMnOpQr"
         assert siti_updated.sheet_name == "Keuangan 2026"
 
-        # 3. /toggleclient flips is_active without deleting user_3003.db
+        # 3. /toggleclient rejects self-deactivation by admin, and flips client without deleting DB
+        msg_self_toggle = DummyMessage(1001)
+        await handlers.cmd_toggleclient(
+            msg_self_toggle,
+            _make_command("toggleclient", "1001"),
+            current_user=admin_user,
+        )  # type: ignore[arg-type]
+        assert any("tidak dapat menonaktifkan" in a for a in msg_self_toggle.answers)
+        admin_still_on = await db.get_user(1001)
+        assert admin_still_on is not None and admin_still_on.is_active is True
+
         msg_toggle = DummyMessage(1001)
         await handlers.cmd_toggleclient(
             msg_toggle,

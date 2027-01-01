@@ -36,7 +36,7 @@ class Settings(BaseSettings):
 
     # Gemini AI (google-genai)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     # Google Sheets (gspread Service Account)
     google_credentials_file: str = "credentials.json"

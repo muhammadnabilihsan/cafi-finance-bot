@@ -56,8 +56,7 @@ class ParsedTransactionItem(BaseModel):
         description="Kategori transaksi.",
     )
     amount: float = Field(
-        gt=0,
-        description="Nominal transaksi dalam Rupiah (angka positif tanpa pemisah ribuan).",
+        description="Nominal transaksi dalam Rupiah (angka positif lebih besar dari 0 tanpa pemisah ribuan).",
     )
     notes: str = Field(
         default="",
@@ -165,9 +164,13 @@ def _call_gemini_text_sync(
     )
 
     if response.parsed is not None:
-        return ParsedTransactionList.model_validate(response.parsed)
+        parsed = ParsedTransactionList.model_validate(response.parsed)
+        parsed.transactions = [tx for tx in parsed.transactions if tx.amount > 0]
+        return parsed
     if response.text:
-        return ParsedTransactionList.model_validate_json(response.text)
+        parsed = ParsedTransactionList.model_validate_json(response.text)
+        parsed.transactions = [tx for tx in parsed.transactions if tx.amount > 0]
+        return parsed
     return ParsedTransactionList(transactions=[])
 
 
@@ -194,9 +197,13 @@ def _call_gemini_receipt_sync(
     )
 
     if response.parsed is not None:
-        return ParsedTransactionList.model_validate(response.parsed)
+        parsed = ParsedTransactionList.model_validate(response.parsed)
+        parsed.transactions = [tx for tx in parsed.transactions if tx.amount > 0]
+        return parsed
     if response.text:
-        return ParsedTransactionList.model_validate_json(response.text)
+        parsed = ParsedTransactionList.model_validate_json(response.text)
+        parsed.transactions = [tx for tx in parsed.transactions if tx.amount > 0]
+        return parsed
     return ParsedTransactionList(transactions=[])
 
 
@@ -376,9 +383,13 @@ def _call_gemini_voice_sync(
     )
 
     if response.parsed is not None:
-        return ParsedTransactionList.model_validate(response.parsed)
+        parsed = ParsedTransactionList.model_validate(response.parsed)
+        parsed.transactions = [tx for tx in parsed.transactions if tx.amount > 0]
+        return parsed
     if response.text:
-        return ParsedTransactionList.model_validate_json(response.text)
+        parsed = ParsedTransactionList.model_validate_json(response.text)
+        parsed.transactions = [tx for tx in parsed.transactions if tx.amount > 0]
+        return parsed
     return ParsedTransactionList(transactions=[])
 
 

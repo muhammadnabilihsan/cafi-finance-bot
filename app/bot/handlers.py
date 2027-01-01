@@ -535,6 +535,12 @@ async def cmd_toggleclient(
         return
 
     target_id = int(raw_arg)
+    if target_id == admin.telegram_user_id:
+        await message.answer(
+            "⚠️ Anda tidak dapat menonaktifkan akun Admin Anda sendiri."
+        )
+        return
+
     updated = await toggle_client_active(target_id)
     if updated is None:
         await message.answer(
