@@ -74,23 +74,27 @@ class ParsedTransactionList(BaseModel):
     )
 
 
-def _today_in_tz() -> date_type:
-    """Return today's date in the configured application timezone."""
+def _today_in_tz(tz_name: Optional[str] = None) -> date_type:
+    """Return today's date in the given timezone (or configured default timezone)."""
     settings = get_settings()
+    target_tz = (tz_name or settings.timezone or "Asia/Makassar").strip()
     try:
-        return datetime.now(ZoneInfo(settings.timezone)).date()
+        return datetime.now(ZoneInfo(target_tz)).date()
     except Exception:
         return date_type.today()
 
 
-def resolve_transaction_date(raw_date: Optional[str]) -> date_type:
+def resolve_transaction_date(
+    raw_date: Optional[str],
+    tz_name: Optional[str] = None,
+) -> date_type:
     """Parse YYYY-MM-DD date string or default to today in local timezone."""
     if raw_date:
         try:
             return date_type.fromisoformat(raw_date.strip())
         except ValueError:
             pass
-    return _today_in_tz()
+    return _today_in_tz(tz_name)
 
 
 def _build_text_prompt(message_text: str, today_str: str) -> str:
@@ -141,11 +145,14 @@ def _build_voice_prompt(today_str: str) -> str:
     )
 
 
-def _call_gemini_text_sync(message_text: str) -> ParsedTransactionList:
+def _call_gemini_text_sync(
+    message_text: str,
+    tz_name: Optional[str] = None,
+) -> ParsedTransactionList:
     """Synchronous Gemini Structured Output call for free-form text."""
     settings = get_settings()
     client = _get_gemini_client()
-    prompt = _build_text_prompt(message_text, _today_in_tz().isoformat())
+    prompt = _build_text_prompt(message_text, _today_in_tz(tz_name).isoformat())
 
     response = client.models.generate_content(
         model=settings.gemini_model,
@@ -168,11 +175,12 @@ def _call_gemini_receipt_sync(
     image_bytes: bytes,
     mime_type: str = "image/jpeg",
     caption: str = "",
+    tz_name: Optional[str] = None,
 ) -> ParsedTransactionList:
     """Synchronous Gemini Structured Output call for receipt OCR."""
     settings = get_settings()
     client = _get_gemini_client()
-    prompt = _build_receipt_prompt(caption, _today_in_tz().isoformat())
+    prompt = _build_receipt_prompt(caption, _today_in_tz(tz_name).isoformat())
     image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
 
     response = client.models.generate_content(
@@ -278,9 +286,12 @@ def _infer_category(
     return "Lainnya"
 
 
-def fallback_parse_text(message_text: str) -> ParsedTransactionList:
+def fallback_parse_text(
+    message_text: str,
+    tz_name: Optional[str] = None,
+) -> ParsedTransactionList:
     """Regex-based offline fallback parser for Indonesian free-form transaction messages."""
-    today_str = _today_in_tz().isoformat()
+    today_str = _today_in_tz(tz_name).isoformat()
     # Split multi-item messages like "beli kopi 25rb dan parkir 2rb" or newline/comma lists
     segments = re.split(r"\s+(?:dan|&|\+)\s+|[\n;]+|,\s*(?=[a-zA-Z])", message_text.strip())
     items: list[ParsedTransactionItem] = []
@@ -327,6 +338,7 @@ def fallback_parse_text(message_text: str) -> ParsedTransactionList:
 
 async def parse_text_transactions(
     message_text: str,
+    tz_name: Optional[str] = None,
 ) -> tuple[list[ParsedTransactionItem], bool]:
     """Parse free-form text using Gemini 2.5 Flash, falling back to regex parser on failure.
 
@@ -334,22 +346,23 @@ async def parse_text_transactions(
         Tuple of (parsed_items, used_fallback).
     """
     try:
-        result = await asyncio.to_thread(_call_gemini_text_sync, message_text)
+        result = await asyncio.to_thread(_call_gemini_text_sync, message_text, tz_name)
         return result.transactions, False
     except Exception as exc:
         logger.warning("Gemini text parsing failed (%s). Falling back to local regex parser.", exc)
-        fallback_result = fallback_parse_text(message_text)
+        fallback_result = fallback_parse_text(message_text, tz_name=tz_name)
         return fallback_result.transactions, True
 
 
 def _call_gemini_voice_sync(
     audio_bytes: bytes,
     mime_type: str = "audio/ogg",
+    tz_name: Optional[str] = None,
 ) -> ParsedTransactionList:
     """Synchronous Gemini Structured Output call for voice note audio."""
     settings = get_settings()
     client = _get_gemini_client()
-    prompt = _build_voice_prompt(_today_in_tz().isoformat())
+    prompt = _build_voice_prompt(_today_in_tz(tz_name).isoformat())
     audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
 
     response = client.models.generate_content(
@@ -384,6 +397,7 @@ def parse_single_amount(raw_text: str) -> Optional[float]:
 async def parse_voice_transactions(
     audio_bytes: bytes,
     mime_type: str = "audio/ogg",
+    tz_name: Optional[str] = None,
 ) -> tuple[list[ParsedTransactionItem], bool]:
     """Parse Telegram voice note audio using Gemini 2.5 Flash native audio understanding."""
     try:
@@ -391,6 +405,7 @@ async def parse_voice_transactions(
             _call_gemini_voice_sync,
             audio_bytes,
             mime_type,
+            tz_name,
         )
         return result.transactions, False
     except Exception as exc:
@@ -402,6 +417,7 @@ async def parse_receipt_transactions(
     image_bytes: bytes,
     mime_type: str = "image/jpeg",
     caption: str = "",
+    tz_name: Optional[str] = None,
 ) -> tuple[list[ParsedTransactionItem], bool]:
     """Parse receipt image using Gemini 2.5 Flash OCR.
 
@@ -413,12 +429,13 @@ async def parse_receipt_transactions(
             image_bytes,
             mime_type,
             caption,
+            tz_name,
         )
         return result.transactions, False
     except Exception as exc:
         logger.warning("Gemini receipt OCR failed (%s).", exc)
         if caption.strip():
-            fallback_result = fallback_parse_text(caption)
+            fallback_result = fallback_parse_text(caption, tz_name=tz_name)
             return fallback_result.transactions, True
         return [], True
 

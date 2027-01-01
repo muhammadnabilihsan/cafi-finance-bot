@@ -6,7 +6,7 @@ services:
     env_file:
       - .env
     environment:
-      - DATABASE_URL=sqlite:////app/data/cafi_finance.db
+      - DATA_DIR=/app/data
       - GOOGLE_CREDENTIALS_FILE=/app/credentials.json
     volumes:
       - ./data:/app/data

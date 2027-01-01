@@ -12,11 +12,12 @@ RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application source
+# Copy application source and helper scripts
 COPY --chown=appuser:appuser app ./app
+COPY --chown=appuser:appuser scripts ./scripts
 
-# Directory for persistent SQLite database volume
-RUN mkdir -p /app/data && chown -R appuser:appuser /app/data
+# Directory for persistent multi-tenant SQLite volume (master.db & tenants/)
+RUN mkdir -p /app/data/tenants && chown -R appuser:appuser /app/data
 
 USER appuser
 

@@ -5,7 +5,15 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
+from sqlalchemy import BigInteger, Column
 from sqlmodel import Field, SQLModel
+
+
+class UserRole(str, Enum):
+    """Supported multi-tenant user roles."""
+
+    ADMIN = "admin"
+    CLIENT = "client"
 
 
 class TransactionType(str, Enum):
@@ -30,6 +38,24 @@ class TransactionCategory(str, Enum):
 def utc_now() -> datetime:
     """Return current timezone-aware UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+class User(SQLModel, table=True):
+    """Master database user record for multi-tenant access control & Google Sheets mapping."""
+
+    __tablename__ = "users"
+
+    telegram_user_id: int = Field(
+        sa_column=Column(BigInteger, primary_key=True, autoincrement=False),
+    )
+    name: str = Field(default="", max_length=255)
+    role: str = Field(default=UserRole.CLIENT.value, max_length=32)
+    spreadsheet_id: Optional[str] = Field(default=None, max_length=255)
+    sheet_name: str = Field(default="Transaksi", max_length=128)
+    timezone: str = Field(default="Asia/Makassar", max_length=64)
+    is_active: bool = Field(default=True, index=True)
+    reminder_enabled: bool = Field(default=True)
+    created_at: datetime = Field(default_factory=utc_now)
 
 
 class Transaction(SQLModel, table=True):

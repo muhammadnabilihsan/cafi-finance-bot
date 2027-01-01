@@ -13,7 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, status
 
 from app.bot.dispatcher import create_bot, create_dispatcher
 from app.config import get_settings
-from app.database import init_db
+from app.database import dispose_all_engines, init_master_db, seed_admin_users
 from app.services.scheduler import start_scheduler
 
 settings = get_settings()
@@ -38,11 +38,21 @@ def _get_bot_and_dp() -> tuple[Bot, Dispatcher]:
     return _bot, _dp
 
 
+async def _startup_databases() -> None:
+    """Initialize master.db and auto-seed admin user(s) when users table is empty."""
+    await asyncio.to_thread(init_master_db)
+    seeded = await seed_admin_users()
+    if seeded:
+        admin_ids = [u.telegram_user_id for u in seeded]
+        logger.info("Master DB initialized & auto-seeded %d admin(s): %s", len(seeded), admin_ids)
+    else:
+        logger.info("Master DB initialized (existing users retained).")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage FastAPI startup and shutdown lifecycle (DB init, scheduler & Telegram webhook)."""
-    await init_db()
-    logger.info("Local database initialized successfully.")
+    """Manage FastAPI startup and shutdown lifecycle (DB init, seed, scheduler & webhook)."""
+    await _startup_databases()
 
     bot: Optional[Bot] = None
     scheduler_task: Optional[asyncio.Task] = None
@@ -72,11 +82,12 @@ async def lifespan(app: FastAPI):
         if bot is not None:
             await bot.session.close()
             logger.info("Telegram bot session closed.")
+        dispose_all_engines()
 
 
 app = FastAPI(
     title="CAFI - Catatan Finansial Bot API",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -123,7 +134,7 @@ async def telegram_webhook(
 
 async def run_polling() -> None:
     """Start the bot in long-polling mode for local development."""
-    await init_db()
+    await _startup_databases()
     bot, dp = _get_bot_and_dp()
     scheduler_task = start_scheduler(bot)
     try:
@@ -138,6 +149,7 @@ async def run_polling() -> None:
             except asyncio.CancelledError:
                 pass
         await bot.session.close()
+        dispose_all_engines()
         logger.info("Polling stopped and bot session closed.")
 
 

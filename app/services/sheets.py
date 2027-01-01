@@ -1,4 +1,4 @@
-"""Google Sheets synchronization service using gspread and Service Account."""
+"""Multi-tenant Google Sheets synchronization service using a single Service Account."""
 
 import asyncio
 import logging
@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import weakref
+from collections import OrderedDict
 from datetime import date as date_type
 from datetime import datetime
 from typing import Optional
@@ -44,34 +45,56 @@ COLUMN_WIDTHS_PX = [
     150,  # E: Nominal
 ]
 
+MAX_CACHED_WORKSHEETS = 100
+
 # Keep strong references to background sync tasks so GC cannot cancel them mid-flight
 _background_tasks: set[asyncio.Task] = set()
 
-# Per-event-loop async lock to prevent duplicate Google Sheets writes between background sync and /sync
-_sync_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+# Per-event-loop, per-tenant async locks to prevent duplicate writes without blocking other clients
+_sync_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def _get_sync_lock() -> asyncio.Lock:
-    """Return an asyncio.Lock bound to the current running event loop."""
+def _get_sync_lock(telegram_user_id: int) -> asyncio.Lock:
+    """Return an asyncio.Lock scoped to the current event loop and tenant user ID."""
     loop = asyncio.get_running_loop()
-    lock = _sync_locks.get(loop)
+    loop_locks = _sync_locks.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _sync_locks[loop] = loop_locks
+    uid = int(telegram_user_id)
+    lock = loop_locks.get(uid)
     if lock is None:
         lock = asyncio.Lock()
-        _sync_locks[loop] = lock
+        loop_locks[uid] = lock
     return lock
 
-# Thread-safe cache for gspread worksheet to avoid re-authenticating on every sync
+
+# Thread-safe cache for gspread client and per-tenant worksheets
 _sheet_lock = threading.Lock()
-_cached_worksheet: Optional[gspread.Worksheet] = None
+_cached_client: Optional[gspread.Client] = None
+_cached_worksheets: OrderedDict[tuple[str, str], gspread.Worksheet] = OrderedDict()
 
 
-def reset_sheets_cache() -> None:
-    """Clear cached gspread worksheet so the next sync re-authenticates."""
-    global _cached_worksheet
+def reset_sheets_cache(
+    spreadsheet_id: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+) -> None:
+    """Clear cached gspread client/worksheets (all or for a specific spreadsheet)."""
+    global _cached_client
     with _sheet_lock:
-        _cached_worksheet = None
+        if spreadsheet_id is None:
+            _cached_client = None
+            _cached_worksheets.clear()
+            return
+        sid = spreadsheet_id.strip()
+        if sheet_name is not None:
+            _cached_worksheets.pop((sid, sheet_name.strip() or "Transaksi"), None)
+        else:
+            keys_to_drop = [k for k in _cached_worksheets if k[0] == sid]
+            for key in keys_to_drop:
+                _cached_worksheets.pop(key, None)
 
 
 def _extract_start_row(updated_range: str) -> Optional[int]:
@@ -182,33 +205,51 @@ def _apply_sheet_styling_sync(worksheet: gspread.Worksheet) -> None:
     )
 
 
-def _get_worksheet_sync(force_refresh: bool = False) -> gspread.Worksheet:
-    """Authenticate with Service Account and return cached target Google Worksheet."""
-    global _cached_worksheet
-    with _sheet_lock:
-        if _cached_worksheet is not None and not force_refresh:
-            return _cached_worksheet
+def _get_gspread_client_locked(force_refresh: bool = False) -> gspread.Client:
+    """Return cached gspread Client authorized with the single Service Account credentials.json."""
+    global _cached_client
+    if _cached_client is not None and not force_refresh:
+        return _cached_client
 
-        settings = get_settings()
-        if not settings.google_spreadsheet_id:
-            raise RuntimeError("GOOGLE_SPREADSHEET_ID is not configured")
-        if not os.path.exists(settings.google_credentials_file):
-            raise FileNotFoundError(
-                f"Google credentials file not found: {settings.google_credentials_file}"
-            )
-
-        credentials = Credentials.from_service_account_file(
-            settings.google_credentials_file,
-            scopes=SCOPES,
+    settings = get_settings()
+    if not os.path.exists(settings.google_credentials_file):
+        raise FileNotFoundError(
+            f"Google credentials file not found: {settings.google_credentials_file}"
         )
-        client = gspread.authorize(credentials)
-        spreadsheet = client.open_by_key(settings.google_spreadsheet_id)
+
+    credentials = Credentials.from_service_account_file(
+        settings.google_credentials_file,
+        scopes=SCOPES,
+    )
+    _cached_client = gspread.authorize(credentials)
+    return _cached_client
+
+
+def _get_worksheet_sync(
+    spreadsheet_id: str,
+    sheet_name: str = "Transaksi",
+    force_refresh: bool = False,
+) -> gspread.Worksheet:
+    """Authenticate with Service Account and return cached target Google Worksheet."""
+    clean_sid = (spreadsheet_id or "").strip()
+    clean_sheet = (sheet_name or "Transaksi").strip() or "Transaksi"
+    if not clean_sid:
+        raise RuntimeError("spreadsheet_id is not configured")
+
+    cache_key = (clean_sid, clean_sheet)
+    with _sheet_lock:
+        if not force_refresh and cache_key in _cached_worksheets:
+            _cached_worksheets.move_to_end(cache_key)
+            return _cached_worksheets[cache_key]
+
+        client = _get_gspread_client_locked(force_refresh=force_refresh)
+        spreadsheet = client.open_by_key(clean_sid)
 
         try:
-            worksheet = spreadsheet.worksheet(settings.google_sheet_name)
+            worksheet = spreadsheet.worksheet(clean_sheet)
         except gspread.WorksheetNotFound:
             worksheet = spreadsheet.add_worksheet(
-                title=settings.google_sheet_name,
+                title=clean_sheet,
                 rows=1000,
                 cols=len(SHEET_HEADERS),
             )
@@ -223,7 +264,10 @@ def _get_worksheet_sync(force_refresh: bool = False) -> gspread.Worksheet:
             )
             _apply_sheet_styling_sync(worksheet)
 
-        _cached_worksheet = worksheet
+        _cached_worksheets[cache_key] = worksheet
+        _cached_worksheets.move_to_end(cache_key)
+        while len(_cached_worksheets) > MAX_CACHED_WORKSHEETS:
+            _cached_worksheets.popitem(last=False)
         return worksheet
 
 
@@ -238,10 +282,18 @@ def _format_transaction_row(tx: Transaction) -> list:
     ]
 
 
-def rebuild_sheet_sync(transactions: list[Transaction]) -> dict[int, Optional[int]]:
+def rebuild_sheet_sync(
+    transactions: list[Transaction],
+    spreadsheet_id: str,
+    sheet_name: str = "Transaksi",
+) -> dict[int, Optional[int]]:
     """Clear worksheet, write styled headers and all transactions cleanly from scratch."""
-    reset_sheets_cache()
-    worksheet = _get_worksheet_sync(force_refresh=True)
+    reset_sheets_cache(spreadsheet_id, sheet_name)
+    worksheet = _get_worksheet_sync(
+        spreadsheet_id=spreadsheet_id,
+        sheet_name=sheet_name,
+        force_refresh=True,
+    )
     worksheet.clear()
 
     all_rows: list[list] = [SHEET_HEADERS]
@@ -262,30 +314,45 @@ def rebuild_sheet_sync(transactions: list[Transaction]) -> dict[int, Optional[in
     return mapping
 
 
-def _append_transactions_sync(transactions: list[Transaction]) -> dict[int, Optional[int]]:
-    """Synchronously append a batch of transactions to Google Sheets.
+def _append_transactions_sync(
+    transactions: list[Transaction],
+    spreadsheet_id: str,
+    sheet_name: str = "Transaksi",
+) -> dict[int, Optional[int]]:
+    """Synchronously append a batch of transactions to a client's Google Sheet.
 
     Retries once with a fresh gspread session if the cached connection fails.
 
     Returns:
         Mapping of {transaction.id: sheet_row_id}.
     """
-    if not transactions:
+    if not transactions or not spreadsheet_id or not spreadsheet_id.strip():
         return {}
 
     rows = [_format_transaction_row(tx) for tx in transactions]
 
     try:
-        worksheet = _get_worksheet_sync(force_refresh=False)
+        worksheet = _get_worksheet_sync(
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+            force_refresh=False,
+        )
         response = worksheet.append_rows(
             rows,
             value_input_option="USER_ENTERED",
             table_range="A1",
         )
     except Exception as first_exc:
-        logger.warning("Cached gspread append failed (%s); refreshing session and retrying once.", first_exc)
-        reset_sheets_cache()
-        worksheet = _get_worksheet_sync(force_refresh=True)
+        logger.warning(
+            "Cached gspread append failed (%s); refreshing session and retrying once.",
+            first_exc,
+        )
+        reset_sheets_cache(spreadsheet_id, sheet_name)
+        worksheet = _get_worksheet_sync(
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+            force_refresh=True,
+        )
         response = worksheet.append_rows(
             rows,
             value_input_option="USER_ENTERED",
@@ -304,48 +371,91 @@ def _append_transactions_sync(transactions: list[Transaction]) -> dict[int, Opti
     return mapping
 
 
-async def sync_transactions_to_sheets(transactions: list[Transaction]) -> int:
-    """Sync transactions to Google Sheets safely under an async lock to prevent duplicates.
+async def sync_transactions_to_sheets(
+    telegram_user_id: int,
+    transactions: list[Transaction],
+    spreadsheet_id: Optional[str],
+    sheet_name: str = "Transaksi",
+) -> int:
+    """Sync a tenant's transactions to their Google Sheet safely under a per-tenant async lock.
 
-    Re-checks SQLite inside the lock so transactions already synced by a concurrent
-    background task or /sync command are skipped.
-
-    Returns:
-        Number of transactions successfully synced and updated in DB.
+    If `spreadsheet_id` is empty/None, safely returns 0 without raising an error
+    so transactions remain saved locally in SQLite with `is_synced=False`.
     """
-    if not transactions:
+    if not transactions or not spreadsheet_id or not spreadsheet_id.strip():
         return 0
 
-    async with _get_sync_lock():
+    clean_sid = spreadsheet_id.strip()
+    clean_sheet = (sheet_name or "Transaksi").strip() or "Transaksi"
+
+    async with _get_sync_lock(telegram_user_id):
         ids = [tx.id for tx in transactions if tx.id is not None]
         if ids:
-            pending = await get_unsynced_by_ids(ids)
+            pending = await get_unsynced_by_ids(telegram_user_id, ids)
         else:
             pending = transactions
 
         if not pending:
             return 0
 
-        row_mapping = await asyncio.to_thread(_append_transactions_sync, pending)
+        row_mapping = await asyncio.to_thread(
+            _append_transactions_sync,
+            pending,
+            clean_sid,
+            clean_sheet,
+        )
         if not row_mapping:
             return 0
-        return await mark_transactions_synced(row_mapping)
+        return await mark_transactions_synced(telegram_user_id, row_mapping)
 
 
-async def _background_sync_worker(transactions: list[Transaction]) -> None:
+async def _background_sync_worker(
+    telegram_user_id: int,
+    transactions: list[Transaction],
+    spreadsheet_id: str,
+    sheet_name: str,
+) -> None:
     """Fault-tolerant background task that syncs transactions without crashing the bot."""
     try:
-        synced_count = await sync_transactions_to_sheets(transactions)
-        logger.info("Background Google Sheets sync succeeded for %d transaction(s).", synced_count)
+        synced_count = await sync_transactions_to_sheets(
+            telegram_user_id=telegram_user_id,
+            transactions=transactions,
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+        )
+        logger.info(
+            "Background Google Sheets sync succeeded for user=%s (%d transaction(s)).",
+            telegram_user_id,
+            synced_count,
+        )
     except Exception as exc:
-        logger.error("Background Google Sheets sync failed (will retry via /sync): %s", exc)
+        logger.error(
+            "Background Google Sheets sync failed for user=%s (will retry via /sync): %s",
+            telegram_user_id,
+            exc,
+        )
 
 
-def schedule_background_sync(transactions: list[Transaction]) -> None:
-    """Fire-and-forget asynchronous Google Sheets sync for newly created transactions."""
-    if not transactions:
+def schedule_background_sync(
+    telegram_user_id: int,
+    transactions: list[Transaction],
+    spreadsheet_id: Optional[str],
+    sheet_name: str = "Transaksi",
+) -> None:
+    """Fire-and-forget asynchronous Google Sheets sync for newly created transactions.
+
+    No-op if `spreadsheet_id` is empty/None (local SQLite keeps `is_synced=False`).
+    """
+    if not transactions or not spreadsheet_id or not spreadsheet_id.strip():
         return
-    task = asyncio.create_task(_background_sync_worker(transactions))
+    task = asyncio.create_task(
+        _background_sync_worker(
+            telegram_user_id=telegram_user_id,
+            transactions=transactions,
+            spreadsheet_id=spreadsheet_id.strip(),
+            sheet_name=(sheet_name or "Transaksi").strip() or "Transaksi",
+        )
+    )
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
@@ -431,27 +541,51 @@ def _parse_sheet_rows(
     return parsed, skipped
 
 
-def _fetch_sheet_rows_sync() -> list[list[str]]:
-    """Fetch all data rows (row 2..end) from the configured Google Worksheet."""
+def _fetch_sheet_rows_sync(
+    spreadsheet_id: str,
+    sheet_name: str = "Transaksi",
+) -> list[list[str]]:
+    """Fetch all data rows (row 2..end) from the client's Google Worksheet."""
     try:
-        worksheet = _get_worksheet_sync(force_refresh=False)
+        worksheet = _get_worksheet_sync(
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+            force_refresh=False,
+        )
         values = worksheet.get_all_values()
     except Exception as first_exc:
-        logger.warning("Cached gspread read failed (%s); refreshing session and retrying.", first_exc)
-        reset_sheets_cache()
-        worksheet = _get_worksheet_sync(force_refresh=True)
+        logger.warning(
+            "Cached gspread read failed (%s); refreshing session and retrying.",
+            first_exc,
+        )
+        reset_sheets_cache(spreadsheet_id, sheet_name)
+        worksheet = _get_worksheet_sync(
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+            force_refresh=True,
+        )
         values = worksheet.get_all_values()
     return values[1:] if len(values) > 1 else []
 
 
-async def pull_transactions_from_sheets(telegram_user_id: int) -> tuple[int, int]:
-    """Pull all rows from Google Sheets and replace local SQLite rows for the user.
+async def pull_transactions_from_sheets(
+    telegram_user_id: int,
+    spreadsheet_id: Optional[str],
+    sheet_name: str = "Transaksi",
+) -> tuple[int, int]:
+    """Pull all rows from the client's Google Sheet and replace their tenant SQLite rows.
 
     Returns:
         Tuple of (synced_count, skipped_invalid_rows).
     """
-    async with _get_sync_lock():
-        raw_rows = await asyncio.to_thread(_fetch_sheet_rows_sync)
+    if not spreadsheet_id or not spreadsheet_id.strip():
+        raise RuntimeError("Spreadsheet ID belum diatur untuk akun ini.")
+
+    clean_sid = spreadsheet_id.strip()
+    clean_sheet = (sheet_name or "Transaksi").strip() or "Transaksi"
+
+    async with _get_sync_lock(telegram_user_id):
+        raw_rows = await asyncio.to_thread(_fetch_sheet_rows_sync, clean_sid, clean_sheet)
         parsed, skipped = _parse_sheet_rows(raw_rows, telegram_user_id)
         count = await replace_user_transactions(telegram_user_id, parsed)
         return count, skipped
@@ -474,17 +608,29 @@ def _row_matches_transaction(row: list[str], tx: Transaction) -> bool:
     )
 
 
-def _delete_transactions_from_sheet_sync(deleted_transactions: list[Transaction]) -> int:
-    """Find and delete matching rows from Google Sheets safely (bottom-up deletion)."""
-    if not deleted_transactions:
+def _delete_transactions_from_sheet_sync(
+    deleted_transactions: list[Transaction],
+    spreadsheet_id: str,
+    sheet_name: str = "Transaksi",
+) -> int:
+    """Find and delete matching rows from the client's Google Sheet (bottom-up deletion)."""
+    if not deleted_transactions or not spreadsheet_id or not spreadsheet_id.strip():
         return 0
 
     try:
-        worksheet = _get_worksheet_sync(force_refresh=False)
+        worksheet = _get_worksheet_sync(
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+            force_refresh=False,
+        )
         all_values = worksheet.get_all_values()
     except Exception:
-        reset_sheets_cache()
-        worksheet = _get_worksheet_sync(force_refresh=True)
+        reset_sheets_cache(spreadsheet_id, sheet_name)
+        worksheet = _get_worksheet_sync(
+            spreadsheet_id=spreadsheet_id,
+            sheet_name=sheet_name,
+            force_refresh=True,
+        )
         all_values = worksheet.get_all_values()
 
     if len(all_values) <= 1:
@@ -519,23 +665,46 @@ def _delete_transactions_from_sheet_sync(deleted_transactions: list[Transaction]
     return len(rows_to_delete)
 
 
-async def _background_delete_worker(deleted_transactions: list[Transaction]) -> None:
+async def _background_delete_worker(
+    telegram_user_id: int,
+    deleted_transactions: list[Transaction],
+    spreadsheet_id: str,
+    sheet_name: str,
+) -> None:
     """Fault-tolerant background task to remove deleted transactions from Google Sheets."""
     try:
-        async with _get_sync_lock():
+        async with _get_sync_lock(telegram_user_id):
             removed = await asyncio.to_thread(
                 _delete_transactions_from_sheet_sync,
                 deleted_transactions,
+                spreadsheet_id,
+                sheet_name,
             )
-        logger.info("Background Google Sheets delete removed %d row(s).", removed)
+        logger.info(
+            "Background Google Sheets delete removed %d row(s) for user=%s.",
+            removed,
+            telegram_user_id,
+        )
     except Exception as exc:
-        logger.error("Background Google Sheets delete failed: %s", exc)
+        logger.error("Background Google Sheets delete failed for user=%s: %s", telegram_user_id, exc)
 
 
-def schedule_background_sheet_delete(deleted_transactions: list[Transaction]) -> None:
-    """Fire-and-forget asynchronous deletion of rows in Google Sheets."""
-    if not deleted_transactions:
+def schedule_background_sheet_delete(
+    deleted_transactions: list[Transaction],
+    spreadsheet_id: Optional[str],
+    sheet_name: str = "Transaksi",
+) -> None:
+    """Fire-and-forget asynchronous deletion of rows in the client's Google Sheet."""
+    if not deleted_transactions or not spreadsheet_id or not spreadsheet_id.strip():
         return
-    task = asyncio.create_task(_background_delete_worker(deleted_transactions))
+    telegram_user_id = deleted_transactions[0].telegram_user_id
+    task = asyncio.create_task(
+        _background_delete_worker(
+            telegram_user_id=telegram_user_id,
+            deleted_transactions=deleted_transactions,
+            spreadsheet_id=spreadsheet_id.strip(),
+            sheet_name=(sheet_name or "Transaksi").strip() or "Transaksi",
+        )
+    )
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)

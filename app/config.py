@@ -18,6 +18,7 @@ class Settings(BaseSettings):
 
     # Telegram Bot
     telegram_bot_token: str = ""
+    admin_telegram_ids: str = ""
     allowed_telegram_ids: str = ""
     bot_mode: Literal["polling", "webhook"] = "polling"
 
@@ -28,7 +29,9 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
 
-    # Database (SQLite by default, ready for PostgreSQL URL)
+    # Multi-Tenant Database Directory (master.db & tenants/user_<id>.db)
+    data_dir: str = "data"
+    # Legacy single-DB URL (kept for backwards compatibility & migration script default)
     database_url: str = "sqlite:///./cafi_finance.db"
 
     # Gemini AI (google-genai)
@@ -41,7 +44,7 @@ class Settings(BaseSettings):
     google_sheet_name: str = "Transaksi"
 
     # App preferences
-    timezone: str = "Asia/Jakarta"
+    timezone: str = "Asia/Makassar"
     log_level: str = "INFO"
 
     # Automated Reminders & Weekly Summary Scheduler
@@ -57,17 +60,40 @@ class Settings(BaseSettings):
             return value.strip().lower()
         return value
 
+    @staticmethod
+    def _parse_id_list(raw_ids: str) -> list[int]:
+        """Parse comma-separated Telegram user IDs preserving order without duplicates."""
+        if not raw_ids or not raw_ids.strip():
+            return []
+        ids: list[int] = []
+        seen: set[int] = set()
+        for raw in raw_ids.split(","):
+            item = raw.strip()
+            if item.isdigit():
+                uid = int(item)
+                if uid not in seen:
+                    seen.add(uid)
+                    ids.append(uid)
+        return ids
+
+    @property
+    def allowed_user_ids_ordered(self) -> list[int]:
+        """Parse ALLOWED_TELEGRAM_IDS preserving original order."""
+        return self._parse_id_list(self.allowed_telegram_ids)
+
     @property
     def allowed_user_ids(self) -> set[int]:
         """Parse comma-separated Telegram user IDs into a set of integers."""
-        if not self.allowed_telegram_ids.strip():
-            return set()
-        ids: set[int] = set()
-        for raw in self.allowed_telegram_ids.split(","):
-            item = raw.strip()
-            if item.isdigit():
-                ids.add(int(item))
-        return ids
+        return set(self.allowed_user_ids_ordered)
+
+    @property
+    def admin_user_ids(self) -> list[int]:
+        """Parse ADMIN_TELEGRAM_IDS; fallback to first ALLOWED_TELEGRAM_IDS if empty."""
+        admins = self._parse_id_list(self.admin_telegram_ids)
+        if admins:
+            return admins
+        allowed = self.allowed_user_ids_ordered
+        return [allowed[0]] if allowed else []
 
     @property
     def full_webhook_url(self) -> str:

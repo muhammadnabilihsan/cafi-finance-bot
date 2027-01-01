@@ -5,33 +5,28 @@ import sqlite3
 import tempfile
 from datetime import date
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event
-from sqlmodel import SQLModel, create_engine
 
 import app.database as db
 import app.services.scheduler as scheduler_module
 from app.bot.handlers import _check_budget_warnings
+from app.config import get_settings
 from app.models import Transaction
 from app.services.parser import parse_single_amount
 
 
 @pytest.fixture()
 def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Create an isolated temporary SQLite database for each test."""
-    db_file = tmp_path / "test_features.db"
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        echo=False,
-        connect_args={"check_same_thread": False},
-    )
-    event.listen(engine, "connect", db._configure_sqlite_pragmas)
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(db, "_engine", engine)
-    yield engine
-    engine.dispose()
+    """Create an isolated temporary multi-tenant DATA_DIR for each test."""
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    get_settings.cache_clear()
+    db.dispose_all_engines()
+    db.init_master_db()
+    yield data_dir
+    db.dispose_all_engines()
+    get_settings.cache_clear()
 
 
 def test_parse_single_amount_variants():
@@ -44,10 +39,11 @@ def test_parse_single_amount_variants():
 
 
 def test_recent_transactions_and_sqlite_backup(isolated_db):
-    """Verify /riwayat ordering and WAL-safe /backup snapshot integrity."""
+    """Verify /riwayat ordering and WAL-safe tenant /backup snapshot integrity."""
 
     async def scenario():
         await db.create_transactions(
+            100,
             [
                 Transaction(
                     telegram_user_id=100,
@@ -73,7 +69,7 @@ def test_recent_transactions_and_sqlite_backup(isolated_db):
                     amount=5_000_000,
                     notes="Gajian",
                 ),
-            ]
+            ],
         )
 
         recent = await db.get_recent_transactions(100, limit=2)
@@ -81,7 +77,7 @@ def test_recent_transactions_and_sqlite_backup(isolated_db):
         assert recent[0].notes == "Gajian"
         assert recent[1].notes == "Ojek"
 
-        backup_bytes = await db.create_sqlite_backup_bytes()
+        backup_bytes = await db.backup_tenant_db_bytes(100)
         assert backup_bytes.startswith(b"SQLite format 3\x00")
 
         # Verify the backup snapshot is a valid readable SQLite DB with all 3 rows
@@ -114,6 +110,7 @@ def test_budget_crud_and_threshold_warnings(isolated_db):
 
         # Spend 85,000 on Makan -> triggers 80% warning for Makan
         saved_1 = await db.create_transactions(
+            100,
             [
                 Transaction(
                     telegram_user_id=100,
@@ -123,13 +120,14 @@ def test_budget_crud_and_threshold_warnings(isolated_db):
                     amount=85_000,
                     notes="Makan malam",
                 )
-            ]
+            ],
         )
         warnings_1 = await _check_budget_warnings(100, saved_1)
         assert any("hampir habis" in w and "Makan" in w for w in warnings_1)
 
         # Spend another 25,000 on Makan -> total 110,000 (>=100% Makan)
         saved_2 = await db.create_transactions(
+            100,
             [
                 Transaction(
                     telegram_user_id=100,
@@ -139,7 +137,7 @@ def test_budget_crud_and_threshold_warnings(isolated_db):
                     amount=25_000,
                     notes="Kopi",
                 )
-            ]
+            ],
         )
         warnings_2 = await _check_budget_warnings(100, saved_2)
         assert any("Melebihi Budget Makan" in w for w in warnings_2)
@@ -150,18 +148,21 @@ def test_budget_crud_and_threshold_warnings(isolated_db):
     asyncio.run(scenario())
 
 
-def test_scheduler_daily_reminder_and_weekly_summary(isolated_db, monkeypatch: pytest.MonkeyPatch):
-    """Verify daily reminder and weekly summary send properly formatted messages."""
+def test_scheduler_daily_reminder_and_weekly_summary(isolated_db):
+    """Verify daily reminder and weekly summary read active users from master.db and tenant DBs."""
     sent_messages: list[tuple[int, str]] = []
 
     class FakeBot:
         async def send_message(self, chat_id: int, text: str, **kwargs):
             sent_messages.append((chat_id, text))
 
-    monkeypatch.setattr(
-        scheduler_module,
-        "get_settings",
-        lambda: SimpleNamespace(allowed_user_ids={100}),
+    # Register active client with reminders enabled in master.db
+    db.upsert_client_sync(
+        telegram_user_id=100,
+        name="Client 100",
+        spreadsheet_id=None,
+        is_active=True,
+        reminder_enabled=True,
     )
 
     async def scenario():
@@ -175,6 +176,7 @@ def test_scheduler_daily_reminder_and_weekly_summary(isolated_db, monkeypatch: p
 
         # Add transactions -> daily wrap-up + weekly summary
         await db.create_transactions(
+            100,
             [
                 Transaction(
                     telegram_user_id=100,
@@ -184,7 +186,7 @@ def test_scheduler_daily_reminder_and_weekly_summary(isolated_db, monkeypatch: p
                     amount=45_000,
                     notes="Makan siang",
                 )
-            ]
+            ],
         )
 
         count_daily_2 = await scheduler_module.send_daily_reminders(bot, today)  # type: ignore[arg-type]

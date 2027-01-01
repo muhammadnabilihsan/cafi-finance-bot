@@ -1,14 +1,15 @@
-"""Unit tests for Google Sheets formatting helpers and Telegram auth middleware."""
+"""Unit tests for Google Sheets formatting helpers and multi-tenant auth middleware."""
 
 import asyncio
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from aiogram.types import Message
 
-import app.bot.dispatcher as dispatcher_module
+import app.database as db
 from app.bot.dispatcher import AllowedUserMiddleware
+from app.config import get_settings
 from app.models import Transaction
 from app.services.parser import (
     _fallback_answer_question,
@@ -52,58 +53,56 @@ def test_format_transaction_row_matches_5_column_layout():
     ]
 
 
-def test_allowed_user_middleware_enforces_whitelist(monkeypatch: pytest.MonkeyPatch):
-    """Verify AllowedUserMiddleware allows whitelisted users and blocks unauthorized ones."""
-    middleware = AllowedUserMiddleware()
-    called_with: list[int] = []
+def test_allowed_user_middleware_enforces_master_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify TenantAuthMiddleware checks master.db and displays sender ID on rejection."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    db.dispose_all_engines()
+    db.init_master_db()
 
-    async def dummy_handler(event, data):
-        called_with.append(event.from_user.id)
-        return "OK"
+    try:
+        db.upsert_client_sync(123, "Active User", "sheet-123", is_active=True)
+        db.upsert_client_sync(456, "Inactive User", None, is_active=False)
 
-    class FakeMessage(Message):
-        """Lightweight stub to satisfy isinstance(event, Message)."""
+        middleware = AllowedUserMiddleware()
+        called_with: list[int] = []
 
-        pass
+        async def dummy_handler(event, data):
+            called_with.append(data["current_user"].telegram_user_id)
+            return "OK"
 
-    # Build minimal dummy event without full Telegram payload validation
-    def make_event(user_id: int):
-        replies: list[str] = []
+        def make_event(user_id: int):
+            replies: list[str] = []
 
-        class StubEvent:
-            from_user = SimpleNamespace(id=user_id)
+            class StubEvent:
+                from_user = SimpleNamespace(id=user_id)
 
-            async def answer(self, text: str, **kwargs):
-                replies.append(text)
+                async def answer(self, text: str, **kwargs):
+                    replies.append(text)
 
-        return StubEvent(), replies
+            return StubEvent(), replies
 
-    # 1. Restricted whitelist: only user 123 allowed
-    monkeypatch.setattr(
-        dispatcher_module,
-        "get_settings",
-        lambda: SimpleNamespace(allowed_user_ids={123}),
-    )
+        active_event, active_replies = make_event(123)
+        inactive_event, inactive_replies = make_event(456)
+        unregistered_event, unregistered_replies = make_event(999)
 
-    allowed_event, _ = make_event(123)
-    denied_event, _ = make_event(999)
+        res_active = asyncio.run(middleware(dummy_handler, active_event, {}))  # type: ignore[arg-type]
+        res_inactive = asyncio.run(middleware(dummy_handler, inactive_event, {}))  # type: ignore[arg-type]
+        res_unreg = asyncio.run(middleware(dummy_handler, unregistered_event, {}))  # type: ignore[arg-type]
 
-    res_allowed = asyncio.run(middleware(dummy_handler, allowed_event, {}))  # type: ignore[arg-type]
-    res_denied = asyncio.run(middleware(dummy_handler, denied_event, {}))  # type: ignore[arg-type]
-
-    assert res_allowed == "OK"
-    assert res_denied is None
-    assert called_with == [123]
-
-    # 2. Empty whitelist: all users allowed
-    monkeypatch.setattr(
-        dispatcher_module,
-        "get_settings",
-        lambda: SimpleNamespace(allowed_user_ids=set()),
-    )
-    res_open = asyncio.run(middleware(dummy_handler, denied_event, {}))  # type: ignore[arg-type]
-    assert res_open == "OK"
-    assert called_with == [123, 999]
+        assert res_active == "OK"
+        assert active_replies == []
+        assert res_inactive is None
+        assert "456" in inactive_replies[0]
+        assert res_unreg is None
+        assert "999" in unregistered_replies[0]
+        assert called_with == [123]
+    finally:
+        db.dispose_all_engines()
+        get_settings.cache_clear()
 
 
 def test_parse_sheet_rows_and_amounts():
@@ -132,6 +131,7 @@ def test_delete_transactions_from_sheet_bottom_up(monkeypatch: pytest.MonkeyPatc
     import app.services.sheets as sheets_module
 
     deleted_row_indices: list[int] = []
+    seen_targets: list[tuple[str, str]] = []
 
     class FakeWorksheet:
         def get_all_values(self):
@@ -145,7 +145,11 @@ def test_delete_transactions_from_sheet_bottom_up(monkeypatch: pytest.MonkeyPatc
         def delete_rows(self, idx: int):
             deleted_row_indices.append(idx)
 
-    monkeypatch.setattr(sheets_module, "_get_worksheet_sync", lambda force_refresh=False: FakeWorksheet())
+    def fake_get_worksheet(spreadsheet_id: str, sheet_name: str = "Transaksi", force_refresh: bool = False):
+        seen_targets.append((spreadsheet_id, sheet_name))
+        return FakeWorksheet()
+
+    monkeypatch.setattr(sheets_module, "_get_worksheet_sync", fake_get_worksheet)
 
     tx1 = Transaction(
         id=1,
@@ -168,10 +172,15 @@ def test_delete_transactions_from_sheet_bottom_up(monkeypatch: pytest.MonkeyPatc
         sheet_row_id=4,
     )
 
-    removed = _delete_transactions_from_sheet_sync([tx1, tx3])
+    removed = _delete_transactions_from_sheet_sync(
+        [tx1, tx3],
+        spreadsheet_id="sheet-777",
+        sheet_name="Transaksi",
+    )
     assert removed == 2
     # Must delete row 4 BEFORE row 2 so index 2 doesn't shift
     assert deleted_row_indices == [4, 2]
+    assert seen_targets == [("sheet-777", "Transaksi")]
 
 
 def test_category_keyword_fix_and_financial_qa():
